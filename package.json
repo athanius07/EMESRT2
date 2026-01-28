@@ -1,0 +1,9 @@
+{
+  "name": "netlify-emesrt-l7l8l9",
+  "version": "2.1.0",
+  "private": true,
+  "type": "commonjs",
+  "dependencies": {
+    "@netlify/blobs": "^6.4.0"
+  }
+}
