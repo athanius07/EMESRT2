@@ -1,32 +1,115 @@
+const { SOURCES } = require('./sources');
+const { classify, toText, extract, getCache, saveCache } = require('./utils');
+const { connectLambda } = require('@netlify/blobs');  // crucial
 
-# EMESRT L7/L8/L9 Tracker — Netlify Package v2.1
+function pickSources(params){
+  const wantMandates   = params.get('mandates') !== '0';
+  const wantSubnat     = params.get('subnational') !== '0';
+  const wantFrameworks = params.get('frameworks') !== '0';
+  let list = [];
+  if (wantMandates) list = list.concat(SOURCES.mandates);
+  if (wantSubnat) list = list.concat(SOURCES.subnational);
+  if (wantFrameworks) list = list.concat(SOURCES.frameworks);
+  return list;
+}
 
-**What’s fixed in v2.1**
-- Added `connectLambda(event)` to **both** functions (`emesrt.js`, `refresh.js`) so **Netlify Blobs** works in Lambda-compat runtime.
-- Keeps weekly **Scheduled Function** (Mon 00:00 UTC) and UI (notes + changelog + CSV).
+async function liveAggregate(list){
+  const out = [];
+  for (const s of list){
+    try {
+      const resp = await fetch(s.url, { headers: { 'User-Agent': 'Netlify-EMESRT-tracker/2.1' }});
+      if (!resp.ok) throw new Error(`status ${resp.status}`);
+      let text = await toText(resp, s.url);
 
-## Deploy via GitHub (recommended)
-1. Create an empty GitHub repo (no README).
-2. Upload the **contents** of this folder (so repo root contains `site/`, `netlify/`, `netlify.toml`, `package.json`).
-3. In Netlify → **Add new project** → **Import from GitHub** → choose your repo.
-4. Configure build settings:
-   - **Publish directory:** `site`
-   - **Functions directory:** `netlify/functions`
-   - **Build command:** *(leave empty)*
-   - **Base directory:** *(leave empty)*
-5. Deploy. Then open **Site → Functions** and confirm `emesrt` and `refresh` are listed.
+      if (!text && process.env.AZURE_OCR_ENDPOINT && process.env.AZURE_OCR_KEY && s.url.toLowerCase().endsWith('.pdf')){
+        try { const buf = Buffer.from(await resp.arrayBuffer()); text = await azureOcrPdf(buf); } catch (e) {}
+      }
 
-## Test endpoints
-- JSON (live): `/.netlify/functions/emesrt?cached=0&mandates=1&subnational=1&frameworks=1`
-- CSV  (live): `/.netlify/functions/emesrt?format=csv&cached=0&mandates=1&subnational=1&frameworks=1`
+      const { levels, year, scope } = extract(text, s);
+      let lv = levels;
+      if (s.country === 'South Africa' && s.category === 'mandate' && (!lv || !lv.length)) lv = ['L9 (functional equivalent: machine intervention)'];
+      if ((s.category === 'subnational' || s.category === 'framework') && (!lv || !lv.length) && /EMESRT|Earth\s*Moving\s*Equipment\s*Safety\s*Round\s*Table/i.test(text)) lv = ['L7','L8','L9'];
 
-## Optional OCR
-Set env vars in Netlify **Site settings → Environment variables**:
-- `AZURE_OCR_ENDPOINT`
-- `AZURE_OCR_KEY`
+      out.push({
+        Country: s.country,
+        'Jurisdiction/Body': s.jurisdiction,
+        'Instrument/Status': classify(s.category),
+        Year: year || new Date().getFullYear(),
+        Levels: (lv && lv.length) ? lv.join(', ') : 'Not detected',
+        'Scope (LV/HME/TMM)': scope,
+        Notes: s.instrument_hint || '',
+        URL: s.url
+      });
+    } catch (err) {
+      out.push({
+        Country: s.country,
+        'Jurisdiction/Body': s.jurisdiction,
+        'Instrument/Status': 'Fetch/parse error',
+        Year: '',
+        Levels: '',
+        'Scope (LV/HME/TMM)': '',
+        Notes: `Error: ${err}`,
+        URL: s.url
+      });
+    }
+  }
+  const dataset = { generated_at: new Date().toISOString(), count: out.length, rows: out };
+  await saveCache(dataset);
+  return dataset;
+}
 
-## Notes
-- `@netlify/blobs` is declared in `package.json` and bundled via `netlify.toml`.
-- Scheduled refresh populates cached dataset and writes a compact changelog to Blobs.
+async function azureOcrPdf(buffer){
+  const endpoint = process.env.AZURE_OCR_ENDPOINT?.replace(/\/$/, '');
+  const key = process.env.AZURE_OCR_KEY;
+  if (!endpoint || !key) return '';
+  const url = `${endpoint}/vision/v3.2/read/analyze`;
+  const resp = await fetch(url, { method: 'POST', headers: { 'Ocp-Apim-Subscription-Key': key, 'Content-Type': 'application/pdf' }, body: buffer });
+  if (!resp.ok) throw new Error(`Azure OCR submit ${resp.status}`);
+  const op = resp.headers.get('operation-location');
+  if (!op) throw new Error('Azure OCR missing operation-location');
+  let status = 'running', out = '';
+  for (let i=0;i<20;i++){
+    await new Promise(r=>setTimeout(r, 2000));
+    const r2 = await fetch(op, { headers: { 'Ocp-Apim-Subscription-Key': key }});
+    const j = await r2.json(); status = j.status;
+    if (status === 'succeeded'){
+      out = (j.analyzeResult.readResults||[]).map(p => p.lines.map(l=>l.text).join(' ')).join('\n');
+      break;
+    }
+    if (status === 'failed') throw new Error('Azure OCR failed');
+  }
+  return out;
+}
 
-Generated: 2026-01-27T09:07:00.832808
+function toCSV(rows){
+  if (!rows.length) return '';
+  const headers = Object.keys(rows[0]);
+  const esc = v => '"' + String(v).replace(/"/g,'""') + '"';
+  return [headers.join(','), ...rows.map(r => headers.map(h => esc(r[h] ?? '')).join(','))].join('\n');
+}
+
+exports.handler = async (event) => {
+  connectLambda(event); // initialize Netlify Blobs in Lambda-compat mode
+  try {
+    const params = new URLSearchParams(event.queryStringParameters || {});
+    const wantCSV = (params.get('format') || '').toLowerCase() === 'csv';
+    const cached = params.get('cached') !== '0';
+    const wantChangelog = params.get('include_changelog') !== '0';
+
+    const list = pickSources(params);
+
+    if (cached){
+      const { latest, changelog } = await getCache();
+      if (latest){
+        const body = JSON.stringify({ ...latest, changelog: wantChangelog ? changelog : undefined }, null, 2);
+        return { statusCode: 200, headers: { 'Content-Type': 'application/json' }, body };
+      }
+    }
+
+    const dataset = await liveAggregate(list);
+    if (wantCSV) return { statusCode: 200, headers: { 'Content-Type': 'text/csv' }, body: toCSV(dataset.rows) };
+    return { statusCode: 200, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dataset, null, 2) };
+  } catch (e){
+    return { statusCode: 500, body: JSON.stringify({ error: String(e) }) };
+  }
+};
